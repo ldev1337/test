@@ -83,13 +83,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v4
-        with:
-          # The action installs command-line tools itself. Empty packages
-          # avoids requesting the removed legacy SDK package named "tools".
-          packages: ''
-
       - name: Install Android SDK, NDK and CMake
         shell: bash
         run: |
