@@ -3,151 +3,105 @@ name: Build APK from uploaded ZIP
 on:
   push:
     paths:
-      - 'source.zip'
+      - '*.zip'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: emberwing-android-apk-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Build EMBERWING APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract source.zip
+      - name: Find and extract uploaded project ZIP
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
 
-          ARCHIVE="$GITHUB_WORKSPACE/source.zip"
-          EXTRACT_DIR="$RUNNER_TEMP/emberwing-extracted"
+          archives=( *.zip )
 
-          if [[ ! -f "$ARCHIVE" ]]; then
-            echo "::error::source.zip was not found in the repository root."
+          if (( ${#archives[@]} == 0 )); then
+            echo "No ZIP found in repository root." >&2
             exit 1
           fi
 
-          mkdir -p "$EXTRACT_DIR"
-          unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+          mkdir -p "$RUNNER_TEMP/emberwing-src"
 
-          # Support both a ZIP with files at its root and a ZIP wrapped in
-          # a directory such as emberwing/.
-          mapfile -t SETTINGS_FILES < <(
-            find "$EXTRACT_DIR" -type f -name settings.gradle -not -path '*/.gradle/*'
-          )
-
-          if (( ${#SETTINGS_FILES[@]} != 1 )); then
-            echo "::error::Expected exactly one settings.gradle; found ${#SETTINGS_FILES[@]}."
-            find "$EXTRACT_DIR" -maxdepth 4 -type f | sort | head -200
-            exit 1
-          fi
-
-          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
-
-          for required in \
-            CMakeLists.txt \
-            android/app/build.gradle \
-            android/app/src/main/AndroidManifest.xml \
-            src/main.c
-          do
-            if [[ ! -f "$PROJECT_DIR/$required" ]]; then
-              echo "::error::Missing required project file: $required"
-              exit 1
-            fi
+          for archive in "${archives[@]}"; do
+            echo "Extracting: $archive"
+            unzip -q "$archive" -d "$RUNNER_TEMP/emberwing-src"
           done
 
-          # Preserve the repository's ZIP-trigger workflow. The uploaded ZIP
-          # also contains an older .github directory; do not overwrite it.
-          rsync -a \
-            --exclude='/.github/' \
-            --exclude='/.git/' \
-            "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
+          mapfile -t settings_files < <(
+            find "$RUNNER_TEMP/emberwing-src" -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \)
+          )
 
-          test -f "$GITHUB_WORKSPACE/settings.gradle"
-          test -f "$GITHUB_WORKSPACE/CMakeLists.txt"
-          echo "Project root: $PROJECT_DIR"
-          echo "Extracted Android project successfully."
+          if (( ${#settings_files[@]} == 0 )); then
+            echo "Could not find settings.gradle or settings.gradle.kts." >&2
+            exit 1
+          fi
 
-      - name: Set up Java 17
+          project_dir="$(dirname "${settings_files[0]}")"
+
+          echo "Android project root: $project_dir"
+
+          if [[ ! -d "$project_dir/app" ]]; then
+            echo "Expected an app/ directory beside the Gradle settings file." >&2
+            exit 1
+          fi
+
+          cp -a "$project_dir"/. "$GITHUB_WORKSPACE"/
+
+          test -f CMakeLists.txt
+
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK command-line tools
-        uses: android-actions/setup-android@v4
-        with:
-          # The action installs command-line tools itself. Empty packages
-          # avoids requesting the removed legacy SDK package named "tools".
-          packages: ''
-
-      - name: Install Android SDK, NDK and CMake
+      - name: Verify Android SDK
         shell: bash
         run: |
-          set -euo pipefail
-          sdkmanager --sdk_root="$ANDROID_HOME" --install \
+          set -e
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          command -v sdkmanager
+          sdkmanager --version
+
+      - name: Accept Android licenses
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;26.3.11579264" \
             "cmake;3.22.1"
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Verify build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          java -version
-          gradle --version
-          sdkmanager --list_installed
-          test -d "$ANDROID_HOME/ndk/26.3.11579264"
-          test -d "$ANDROID_HOME/cmake/3.22.1"
-
       - name: Build debug APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          gradle --no-daemon --stacktrace :app:assembleDebug
-
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          if [[ ! -s "$APK" ]]; then
-            echo "::error::Gradle completed but the APK is missing or empty: $APK"
-            exit 1
-          fi
-
-          ls -lh "$APK"
-          sha256sum "$APK"
+        run: gradle --no-daemon :app:assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: EMBERWING-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
-
-      - name: Upload build diagnostics on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: EMBERWING-build-diagnostics
-          path: |
-            android/app/build/outputs/
-            android/app/.cxx/
-            **/build/reports/
-          if-no-files-found: ignore
-          retention-days: 7
-
