@@ -1,0 +1,76 @@
+name: Build APK from uploaded ZIP
+
+on:
+  push:
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=( *.zip )
+          if (( ${#archives[@]} == 0 )); then
+            echo 'No ZIP found in repository root.' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/emberwing-src"
+          for archive in "${archives[@]}"; do
+            echo "Extracting: $archive"
+            unzip -q "$archive" -d "$RUNNER_TEMP/emberwing-src"
+          done
+          project_dir=$(find "$RUNNER_TEMP/emberwing-src" -type f -name settings.gradle -printf '%h\n' | head -n 1)
+          if [[ -z "${project_dir:-}" ]]; then
+            echo 'Could not find settings.gradle inside uploaded ZIP.' >&2
+            exit 1
+          fi
+          cp -a "$project_dir"/. "$GITHUB_WORKSPACE"/
+          test -f settings.gradle
+          test -f CMakeLists.txt
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;26.3.11579264" \
+            "cmake;3.22.1"
+          yes | sdkmanager --licenses
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EMBERWING-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
